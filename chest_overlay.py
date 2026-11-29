@@ -426,6 +426,7 @@ class HUD:
         self.labels = {item:(self.catalog[k][1] if k in self.catalog else titles[k]) for item,_,_,k in self.points}
         self.settings_window = None
         self.settings_event = threading.Event()
+        self.nearest_event = threading.Event()
         self.quit_event = threading.Event()
         self.settings_stamp = None
         self.next_settings_check = 0
@@ -628,6 +629,8 @@ class HUD:
             self.queue_mark(cursor.x, cursor.y)
         elif action.startswith("undo"):
             self.actions.append(("undo",))
+        elif action == "nearest":
+            self.nearest_event.set()
         elif action.startswith("debug"):
             self.debug.start()
         elif action == "settings":
@@ -649,7 +652,8 @@ class HUD:
             focused = bool(game_rect())
             codes = self.key_codes
             active = {(action,mods,key) for action,(mods,key) in codes.items()
-                      if focused and (action != "mark" or self.on_world_map)}
+                      if focused and (action != "mark" or self.on_world_map)
+                      and (action != "nearest" or not self.on_world_map)}
             for action,mods,key in previous - active:
                 if registered.pop(action, False):
                     user.UnregisterHotKey(None, ids[action])
@@ -686,6 +690,26 @@ class HUD:
         logging.info("map shortcut pressed at %d,%d target=%s", x, y, item)
         if item is not None:
             self.actions.append(("mark", time.monotonic(), item, x, y))
+
+    def mark_nearest(self, distances, transform):
+        found = set(self.found)
+        radius = min(160, 87*np.linalg.norm(transform[0, :2]))
+        candidates = [idx for idx in np.flatnonzero(self.enabled & (distances < radius))
+                      if self.points[idx][0] not in found]
+        if candidates:
+            idx = min(candidates, key=distances.__getitem__)
+            item = self.points[idx][0]
+            updated = self.found + [item]
+            save_state(updated)
+            self.found = updated
+            self.drawn_world = None
+            if self.pending and self.chests[self.pending[0]][0] == item:
+                self.pending = None
+            self.notice = f"Отмечено: {self.labels[item]}"
+            logging.info("manually marked nearest object %d", item)
+        else:
+            self.notice = "На мини-карте нет доступных меток"
+        self.notice_until = time.monotonic() + 2
 
     def apply_actions(self, world_map):
         while self.actions:
@@ -750,6 +774,7 @@ class HUD:
             if not rect:
                 self.map_targets = ()
                 self.actions.clear()
+                self.nearest_event.clear()
                 self.root.withdraw()
                 self.next_map_check = 0
                 self.on_world_map = False
@@ -771,6 +796,7 @@ class HUD:
                 self.on_world_map = matrix is not None
                 self.next_map_check = now + 4
                 if self.on_world_map:
+                    self.nearest_event.clear()
                     if not was_on_map:
                         self.matcher.remember_visible_layer(map_frame, matrix)
                     # Reuse the canvas while the map, window and collection are stationary.
@@ -815,6 +841,10 @@ class HUD:
             crop = self.grab(left, top, size, size)
             transform = self.matcher.locate(crop)
             if transform is None:
+                if self.nearest_event.is_set():
+                    self.nearest_event.clear()
+                    self.notice = "Для отметки нужна позиция · M — карта"
+                    self.notice_until = time.monotonic() + 2
                 # Use the same client-area capture as diagnostic screenshots.
                 wx, wy, ww, wh = window_rect
                 screen = self.grab(wx, wy, ww, wh)
@@ -842,6 +872,9 @@ class HUD:
             else:
                 center = transform @ np.array([92, 92, 1])
                 dist = np.linalg.norm(self.xy - center, axis=1)
+                if self.nearest_event.is_set():
+                    self.nearest_event.clear()
+                    self.mark_nearest(dist, transform)
                 if interacted:
                     nearest = int(np.argmin(dist[:len(self.chests)]))
                     logging.info("interaction at %.1f,%.1f: nearest chest %d (%s), distance %.1f",
