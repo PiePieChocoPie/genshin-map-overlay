@@ -51,8 +51,28 @@ def build_chests():
     return len(chests)
 
 
+def build_pyramid():
+    sift = cv2.SIFT_create(nfeatures=350, contrastThreshold=.012)
+    points, descriptors = [], []
+    for tile in sorted((CACHE / "tiles/v72-rc1/14").glob("*.jpg")):
+        x, y = map(int, tile.stem.split("_"))
+        if not (-18 <= x <= -14 and 18 <= y <= 21):
+            continue
+        gray = cv2.imdecode(np.frombuffer(tile.read_bytes(), np.uint8), 0)
+        if gray is None:
+            continue
+        keys, desc = sift.detectAndCompute(gray, None)
+        if desc is not None:
+            points.extend((x*128 + k.pt[0]/2, (-y-1)*128 + k.pt[1]/2) for k in keys)
+            descriptors.append(desc.astype(np.uint8))
+    if not descriptors:
+        raise RuntimeError("No Pyramid detail tiles in the cache")
+    np.savez_compressed(ASSETS / "pyramid.npz", xy=np.float32(points), desc=np.vstack(descriptors))
+
+
 def build():
     count = build_chests()
+    build_pyramid()
     sift = cv2.SIFT_create(nfeatures=160, contrastThreshold=0.014)
     points, descriptors = [], []
     tiles = sorted((CACHE / "tiles/v72-rc1/13").glob("*.jpg"))

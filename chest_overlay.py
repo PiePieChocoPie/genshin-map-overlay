@@ -36,7 +36,7 @@ WORDS = {"common": ("обычный", "common"), "exquisite": ("богатый",
          "precious": ("драгоценный", "precious"), "luxurious": ("роскошный", "luxurious"),
          "remarkable": ("удивительный", "remarkable")}
 REWARDS = ("опыт приключений", "камень истока", "печать анемо", "печать гидро",
-           "adventure exp", "primogem", "hydro sigil")
+           "печать луны", "adventure exp", "primogem", "hydro sigil", "lunar sigil")
 
 
 class TerrainMatcher:
@@ -99,6 +99,10 @@ class Matcher:
             self.index = cv2.FlannBasedMatcher(dict(algorithm=1, trees=3), dict(checks=42))
             self.index.add([ref["desc"].astype(np.float32)])
         self.index.train()
+        with np.load(BASE / "chest_data/pyramid.npz") as ref:
+            self.pyramid_xy = ref["xy"]
+            self.pyramid_desc = ref["desc"].astype(np.float32)
+        self.detail_matcher = cv2.BFMatcher()
         self.sift = cv2.SIFT_create(nfeatures=160, contrastThreshold=0.014)
         self.map_sift = cv2.SIFT_create(nfeatures=1100, contrastThreshold=0.012)
         self.mask = np.zeros((184, 184), np.uint8)
@@ -125,12 +129,14 @@ class Matcher:
 
     def locate(self, image):
         gray = self.map_gray(image, (184, 184), 4)
-        matrix = self.landmarks(gray)
-        return matrix if matrix is not None else self.terrain.locate(gray)
-
-    def landmarks(self, gray):
         keys, desc = self.sift.detectAndCompute(gray, self.mask)
-        return self.fit(keys, desc, 6, 260, .16, 1.6)
+        matrix = self.fit(keys, desc, 6, 260, .16, 1.6)
+        if matrix is None:
+            matrix = self.fit(keys, desc, 9, 430, .23, .34,
+                              reference=(self.pyramid_xy, self.pyramid_desc))
+            if matrix is not None and (matrix[0, 0] <= 0 or abs(matrix[1, 0]) > .02):
+                matrix = None
+        return matrix if matrix is not None else self.terrain.locate(gray)
 
     def world_map(self, image):
         height, width = image.shape[:2]
@@ -185,15 +191,19 @@ class Matcher:
         matrix[:, 2] -= matrix[:, :2] @ [left, top]
         return matrix
 
-    def fit(self, keys, desc, minimum, area, min_scale, max_scale):
+    def fit(self, keys, desc, minimum, area, min_scale, max_scale, reference=None):
         if desc is None or len(keys) < minimum:
             return
-        pairs = self.index.knnMatch(desc, k=2)
-        good = [a for a, b in pairs if a.distance < 0.78 * b.distance]
+        if reference is None:
+            xy, pairs, ratio = self.xy, self.index.knnMatch(desc, k=2), .78
+        else:
+            xy, descriptors = reference
+            pairs, ratio = self.detail_matcher.knnMatch(desc, descriptors, k=2), .83
+        good = [a for a, b in pairs if a.distance < ratio * b.distance]
         if len(good) < minimum:
             return
         screen = np.float32([keys[m.queryIdx].pt for m in good])
-        world = self.xy[[m.trainIdx for m in good]]
+        world = xy[[m.trainIdx for m in good]]
         matrix, valid = cv2.estimateAffinePartial2D(screen, world, method=cv2.RANSAC,
                                                     ransacReprojThreshold=2.2)
         if matrix is None or valid.sum() < minimum:
@@ -418,6 +428,10 @@ class HUD:
                 continue
             if kind is None or marker_kind in (kind, "puzzle"):
                 close.append(idx)
+        if kind and distances is not None and len(close) > 1:
+            nearest, runner_up = sorted(close, key=distances.__getitem__)[:2]
+            if distances[nearest] < 3 and distances[runner_up] - distances[nearest] > 5:
+                close = [nearest]
         rewards = region(.015, .36, .32, .44)
         reward = any(word in rewards for word in REWARDS)
         if self.debug.journal is not None:
