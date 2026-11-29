@@ -37,6 +37,7 @@ WORDS = {"common": ("обычный", "common"), "exquisite": ("богатый",
          "remarkable": ("удивительный", "remarkable")}
 REWARDS = ("опыт приключений", "камень истока", "печать анемо", "печать гидро",
            "печать луны", "adventure exp", "primogem", "hydro sigil", "lunar sigil")
+CHEST_REWARD_WINDOW = 5
 OCULUS_NAMES = {
     "o5": ("анемокул", "anemoculus"), "o6": ("геокул", "geoculus"),
     "o194": ("электрокул", "electroculus"), "o403": ("дендрокул", "dendroculus"),
@@ -575,6 +576,16 @@ class HUD:
             return self.text(x+int(w*left), y+int(h*top), int(w*width), int(h*height))
         raw_prompt = region(.53, .37, .28, .30)
         prompt = re.sub(r"[\W_]+", "", raw_prompt.casefold())
+        if len(candidates) and "сундук" not in prompt and "chest" not in prompt:
+            # White interaction text can disappear in OCR against a bright scene.
+            crop = self.grab(x+int(w*.53), y+int(h*.37), int(w*.28), int(h*.30))
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGRA2GRAY)
+            _, contrast = cv2.threshold(gray, 185, 255, cv2.THRESH_BINARY)
+            result = self.loop.run_until_complete(
+                recognize(self.ocr, cv2.cvtColor(contrast, cv2.COLOR_GRAY2BGRA)))
+            cleaned = re.sub(r"[\W_]+", "", result.casefold())
+            if "сундук" in cleaned or "chest" in cleaned:
+                raw_prompt, prompt = result, cleaned
         # The adjective alone is insufficient: artifacts can also be called precious.
         has_chest = "сундук" in prompt or "chest" in prompt
         kind = next((k for k, words in WORDS.items() if any(word in prompt for word in words)), None)
@@ -605,7 +616,7 @@ class HUD:
             self.pending = (int(close[0]), now)
         elif self.pending:
             idx, last = self.pending
-            if now - last > 4 or idx not in candidates or has_chest:
+            if now - last > CHEST_REWARD_WINDOW or idx not in candidates or has_chest:
                 self.pending = None
             elif not has_chest and reward and not self.reward_visible:
                 item = self.chests[idx][0]
@@ -959,7 +970,7 @@ class HUD:
                 if interacted:
                     logging.info("interaction: minimap position unavailable")
                 self.next_map_check = min(self.next_map_check, now + .5)
-                if self.pending and time.monotonic() - self.pending[1] > 4:
+                if self.pending and time.monotonic() - self.pending[1] > CHEST_REWARD_WINDOW:
                     self.pending = None
                     self.reward_visible = False
                 status = "Позиция не найдена · M — карта"
