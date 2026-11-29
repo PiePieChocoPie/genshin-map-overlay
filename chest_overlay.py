@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import sys
 from pathlib import Path
 import threading
 import time
@@ -751,6 +752,11 @@ class HUD:
 
 
 if __name__ == "__main__":
+    if "--settings" in sys.argv[1:]:
+        settings = tk.Tk()
+        prefs.show(settings)
+        settings.mainloop()
+        sys.exit(0)
     logging.basicConfig(filename=STATE/"overlay.log", level=logging.INFO,
                         format="%(asctime)s %(message)s", encoding="utf8")
     mutex = ct.windll.kernel32.CreateMutexW(None, False, "Local\\GenshinChestHUD")
