@@ -140,9 +140,24 @@ class Matcher:
         if matrix is None:
             matrix = self.fit(keys, desc, 9, 430, .23, .34,
                               reference=(self.pyramid_xy, self.pyramid_desc))
-            if matrix is not None and (matrix[0, 0] <= 0 or abs(matrix[1, 0]) > .02):
-                matrix = None
-        return matrix if matrix is not None else self.terrain.locate(gray)
+        if matrix is not None and matrix[0, 0] > 0 and abs(matrix[1, 0]) < .075*matrix[0, 0]:
+            return matrix
+        terrain = self.terrain.locate(gray)
+        if terrain is not None:
+            return terrain
+        # City zoom changes the size of map features, independently of display resolution.
+        for side in (124, 248):
+            scale = side / 184
+            query = cv2.resize(gray, (side, side), interpolation=cv2.INTER_LINEAR)
+            mask = cv2.resize(self.mask, (side, side), interpolation=cv2.INTER_NEAREST)
+            keys, desc = self.sift.detectAndCompute(query, mask)
+            for reference in (None, (self.pyramid_xy, self.pyramid_desc)):
+                alternate = self.fit(keys, desc, 10, 480*scale**2, .15/scale, 1.65/scale,
+                                     reference=reference)
+                if (alternate is not None and alternate[0, 0] > 0
+                        and abs(alternate[1, 0]) < .055*alternate[0, 0]):
+                    alternate[:, :2] *= scale
+                    return alternate
 
     def world_map(self, image):
         height, width = image.shape[:2]
@@ -802,7 +817,7 @@ class HUD:
                 if self.pending and time.monotonic() - self.pending[1] > 4:
                     self.pending = None
                     self.reward_visible = False
-                status = "Ищу мини-карту"
+                status = "Позиция не найдена · M — карта"
             else:
                 center = transform @ np.array([92, 92, 1])
                 dist = np.linalg.norm(self.xy - center, axis=1)
