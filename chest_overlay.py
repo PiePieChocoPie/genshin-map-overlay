@@ -24,7 +24,7 @@ from winrt.windows.media.ocr import OcrEngine
 from winrt.windows.storage.streams import DataWriter
 
 BASE = Path(__file__).resolve().parent
-STATE = Path(os.environ["LOCALAPPDATA"]) / "GenshinChestHUD"
+STATE = prefs.DATA_DIR
 STATE.mkdir(exist_ok=True)
 user = ct.windll.user32
 user.GetAncestor.restype = wt.HWND
@@ -284,7 +284,20 @@ def game_viewport(rect, resolution):
 
 def read_state():
     path = STATE / "found.json"
-    return json.loads(path.read_text()) if path.exists() else []
+    if path.exists():
+        return json.loads(path.read_text())
+    combined = {}
+    for folder in prefs.legacy_profiles():
+        source = folder / "found.json"
+        try:
+            items = json.loads(source.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(items, list) and all(type(item) is int for item in items):
+            combined.update(dict.fromkeys(items))
+    if combined:
+        save_state(list(combined))
+    return list(combined)
 
 
 def save_state(items):
@@ -966,7 +979,7 @@ class HUD:
                 target = self.nearest_marker(dist, transform) if confirmed else None
                 if target is not None:
                     item = self.points[target][0]
-                    status = f"{self.labels[item]}\n{self.bindings['nearest']} — отметить"
+                    status = f"{self.labels[item]}\n{self.bindings['nearest']} — отметить\n{status}"
             self.canvas.create_text(size/2, size+6, text=self.debug.status() or
                                     (self.notice if now < self.notice_until else status), fill="#fff1c8",
                                     anchor="n", justify="center", width=size-8,

@@ -7,7 +7,30 @@ import string
 import tkinter as tk
 from tkinter import ttk
 
-FILE = Path(os.environ["LOCALAPPDATA"]) / "GenshinChestHUD" / "settings.json"
+DATA_DIR = Path(os.environ["USERPROFILE"]) / ".teyvat-overlay"
+FILE = DATA_DIR / "settings.json"
+
+
+def legacy_profiles():
+    local = Path(os.environ["LOCALAPPDATA"])
+    yield local / "GenshinChestHUD"
+    for package in (local / "Packages").glob("OpenAI.Codex_*"):
+        yield package / "LocalCache" / "Local" / "GenshinChestHUD"
+
+
+def migrate_settings():
+    if FILE.exists():
+        return
+    for folder in legacy_profiles():
+        try:
+            source = (folder / "settings.json").read_bytes()
+            json.loads(source)
+            FILE.parent.mkdir(parents=True, exist_ok=True)
+            with FILE.open("xb") as target:
+                target.write(source)
+            return
+        except (OSError, ValueError):
+            continue
 GROUPS = {"chests": "Сундуки", "oculi": "Окулы", "seelies": "Феи и маниту",
           "challenges": "Испытания", "puzzles": "Загадки и механизмы"}
 PALETTE = {"oculi": "#70dcff", "seelies": "#75efcc", "challenges": "#ff8984", "puzzles": "#d6a1ff"}
@@ -36,6 +59,7 @@ def parse(binding):
 
 
 def load():
+    migrate_settings()
     try:
         raw = json.loads(FILE.read_text("utf-8"))
         groups = [g for g in raw["groups"] if g in GROUPS]
