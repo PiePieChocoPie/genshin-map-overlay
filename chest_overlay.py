@@ -219,6 +219,16 @@ def game_rect():
         return origin.x, origin.y, rect.right, rect.bottom
 
 
+def game_viewport(rect, resolution):
+    if resolution is None:
+        return rect
+    x, y, width, height = rect
+    ref_width, ref_height = resolution
+    scale = min(width / ref_width, height / ref_height)
+    view_width, view_height = round(ref_width * scale), round(ref_height * scale)
+    return x + (width-view_width)//2, y + (height-view_height)//2, view_width, view_height
+
+
 def read_state():
     path = STATE / "found.json"
     return json.loads(path.read_text()) if path.exists() else []
@@ -486,7 +496,14 @@ class HUD:
         return min(hits)[2] if hits else None
 
     def load_preferences(self):
-        groups, self.bindings = prefs.load()
+        groups, self.bindings, resolution = prefs.load()
+        if resolution != getattr(self, "resolution", None):
+            self.matcher.map_anchor = None
+            self.matcher.terrain.last = None
+            self.next_map_check = 0
+            self.pending = None
+            self.reward_visible = False
+        self.resolution = resolution
         self.key_codes = {k: prefs.parse(v) for k,v in self.bindings.items()}
         self.enabled = np.isin(self.groups, groups)
         # The known Pneumousia chest belongs to both chest and puzzle filters.
@@ -629,7 +646,8 @@ class HUD:
         self.tick_timer = None
         delay = 500
         try:
-            rect = game_rect()
+            window_rect = game_rect()
+            rect = game_viewport(window_rect, self.resolution) if window_rect else None
             if not rect:
                 self.map_targets = ()
                 self.actions.clear()
@@ -642,7 +660,7 @@ class HUD:
                 self.reward_visible = False
                 return
             x, y, w, h = rect
-            s = h / 1080
+            s = min(h / 1080, w / 1920)
             size = round(184*s)
             left, top = x+round(76*s), y+round(33*s)
             now = time.monotonic()

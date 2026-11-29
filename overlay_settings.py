@@ -41,13 +41,18 @@ def load():
         keys = {**DEFAULT_KEYS, **{k:v for k,v in raw["keys"].items() if k in ACTIONS}}
         if len({parse(v) for v in keys.values()}) != len(keys):
             raise ValueError("duplicate shortcuts")
-        return groups, keys
+        resolution = raw.get("resolution")
+        if not (isinstance(resolution, list) and len(resolution) == 2
+                and all(type(n) is int for n in resolution)
+                and 480 <= resolution[0] <= 16384 and 320 <= resolution[1] <= 16384):
+            resolution = None
+        return groups, keys, resolution
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return list(GROUPS), DEFAULT_KEYS.copy()
+        return list(GROUPS), DEFAULT_KEYS.copy(), None
 
 
 def show(window):
-    groups, keys = load()
+    groups, keys, resolution = load()
     window.title("Настройки карты Тейвата")
     window.resizable(False, False)
     outer = ttk.Frame(window, padding=18)
@@ -58,6 +63,17 @@ def show(window):
     keyboard = ttk.Frame(tabs, padding=14)
     tabs.add(layers, text="  Метки карты  ")
     tabs.add(keyboard, text="  Клавиши  ")
+    display = ttk.Frame(tabs, padding=14)
+    tabs.add(display, text="  Экран  ")
+    automatic = tk.BooleanVar(window, resolution is None)
+    width, height = (tk.StringVar(window, str(n)) for n in (resolution or (1920, 1080)))
+    ttk.Checkbutton(display, text="Определять по окну игры", variable=automatic).grid(
+        row=0, columnspan=2, sticky="w", pady=(0, 12))
+    for row, label, value in ((1, "Ширина, px", width), (2, "Высота, px", height)):
+        ttk.Label(display, text=label).grid(row=row, column=0, sticky="w", pady=5)
+        ttk.Entry(display, textvariable=value, width=12).grid(row=row, column=1, padx=12)
+    ttk.Label(display, text="Для ручной настройки сними галочку и укажи разрешение из настроек Genshin Impact.",
+              wraplength=310).grid(row=3, columnspan=2, sticky="w", pady=10)
     ttk.Label(layers, text="Показывать на большой карте и мини-карте").grid(row=0,column=0,columnspan=2,pady=(0,10),sticky="w")
     checks = {g:tk.BooleanVar(window, g in groups) for g in GROUPS}
     def select(only):
@@ -107,10 +123,21 @@ def show(window):
         if active:
             msg.set("Заверши ввод сочетания или нажми Esc")
             return
+        resolution = None
+        if not automatic.get():
+            try:
+                w, h = int(width.get()), int(height.get())
+                if not (480 <= w <= 16384 and 320 <= h <= 16384):
+                    raise ValueError
+                resolution = [w, h]
+            except ValueError:
+                msg.set("Введи целые числа. Ширина 480–16384, высота 320–16384.")
+                return
         try:
             FILE.parent.mkdir(exist_ok=True,parents=True)
             temp=FILE.with_suffix(f".{os.getpid()}.tmp")
-            temp.write_text(json.dumps({"groups":[g for g,v in checks.items() if v.get()],"keys":keys},ensure_ascii=False),encoding="utf-8")
+            temp.write_text(json.dumps({"groups":[g for g,v in checks.items() if v.get()],
+                                        "keys":keys, "resolution":resolution},ensure_ascii=False),encoding="utf-8")
             temp.replace(FILE)
         except OSError as error:
             msg.set(str(error));return
