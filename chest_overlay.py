@@ -1,0 +1,768 @@
+"""Chest-only HUD for the Windows edition of Genshin Impact."""
+import asyncio
+from collections import deque
+import ctypes as ct
+from ctypes import wintypes as wt
+from datetime import datetime
+import json
+import logging
+import os
+import re
+from pathlib import Path
+import threading
+import time
+import tkinter as tk
+import overlay_settings as prefs
+
+import cv2
+import mss
+import numpy as np
+from winrt.windows.globalization import Language
+from winrt.windows.graphics.imaging import BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap
+from winrt.windows.media.ocr import OcrEngine
+from winrt.windows.storage.streams import DataWriter
+
+BASE = Path(__file__).resolve().parent
+STATE = Path(os.environ["LOCALAPPDATA"]) / "GenshinChestHUD"
+STATE.mkdir(exist_ok=True)
+user = ct.windll.user32
+user.GetAncestor.restype = wt.HWND
+user.GetForegroundWindow.restype = wt.HWND
+cv2.setNumThreads(1)
+COLORS = {"common": "#f7dfac", "exquisite": "#81dfac", "precious": "#8abfff",
+          "luxurious": "#e4aaff", "remarkable": "#ffd35e", "puzzle": "#92ddea"}
+WORDS = {"common": ("обычный", "common"), "exquisite": ("богатый", "exquisite"),
+         "precious": ("драгоценный", "precious"), "luxurious": ("роскошный", "luxurious"),
+         "remarkable": ("удивительный", "remarkable")}
+REWARDS = ("опыт приключений", "камень истока", "печать анемо", "печать гидро",
+           "adventure exp", "primogem", "hydro sigil")
+
+
+class TerrainMatcher:
+    """North-up open-world minimap fallback for terrain with few distinctive landmarks."""
+    def __init__(self):
+        with np.load(BASE / "chest_data/overview.npz") as data:
+            self.map = data["gray"].astype(np.float32)
+            self.origin = data["origin"]
+        self.side = 38
+        mask = np.zeros((self.side, self.side), np.float32)
+        cv2.circle(mask, (19, 19), 17, 1, -1)
+        cv2.circle(mask, (19, 19), 4, 0, -1)
+        self.mask = mask
+        area = mask.sum()
+        sums = cv2.matchTemplate(self.map, mask, cv2.TM_CCORR)
+        squares = cv2.matchTemplate(self.map**2, mask, cv2.TM_CCORR)
+        self.norm = np.sqrt(np.maximum(squares - sums*sums/area, area*16))
+        self.last = None
+        self.next_search = 0
+
+    def search(self, query, norm, x, y, width, height):
+        region = self.map[y:y+height+self.side-1, x:x+width+self.side-1]
+        scores = cv2.matchTemplate(region, query, cv2.TM_CCORR)
+        scores /= self.norm[y:y+height, x:x+width] * norm
+        _, best, _, (u, v) = cv2.minMaxLoc(scores)
+        if best < .70:
+            return
+        scores[max(0,v-4):v+5, max(0,u-4):u+5] = -1
+        if best - scores.max() < .055:
+            return
+        return x+u, y+v
+
+    def locate(self, gray):
+        query = cv2.resize(gray, (self.side, self.side), interpolation=cv2.INTER_AREA).astype(np.float32)
+        query = (query - (query*self.mask).sum()/self.mask.sum()) * self.mask
+        norm = np.linalg.norm(query)
+        if norm < 90:
+            return
+        height, width = self.norm.shape
+        hit = None
+        if self.last:
+            u,v = self.last
+            x,y = max(0,u-16), max(0,v-16)
+            hit = self.search(query, norm, x, y, min(width-x,33), min(height-y,33))
+        if hit is None and time.monotonic() >= self.next_search:
+            self.next_search = time.monotonic()+1.5
+            hit = self.search(query, norm, 0, 0, width, height)
+        if hit is None:
+            return
+        self.last = hit
+        x,y = self.origin + 4*np.array(hit)
+        scale = self.side*4/184
+        return np.float64([[scale, 0, x], [0, scale, y]])
+
+
+class Matcher:
+    def __init__(self):
+        with np.load(BASE / "chest_data/surface.npz") as ref:
+            self.xy = ref["xy"]
+            self.index = cv2.FlannBasedMatcher(dict(algorithm=1, trees=3), dict(checks=42))
+            self.index.add([ref["desc"].astype(np.float32)])
+        self.index.train()
+        self.sift = cv2.SIFT_create(nfeatures=160, contrastThreshold=0.014)
+        self.map_sift = cv2.SIFT_create(nfeatures=1100, contrastThreshold=0.012)
+        self.mask = np.zeros((184, 184), np.uint8)
+        cv2.circle(self.mask, (92, 92), 88, 255, -1)
+        cv2.circle(self.mask, (92, 92), 14, 0, -1)
+        self.terrain = TerrainMatcher()
+        self.map_anchor = None
+
+    @staticmethod
+    def map_gray(image, size, marker_radius):
+        # The shared desktop includes our chest icons. Remove their dark outline
+        # and interior only from the working copy used to register the map.
+        gray = cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+        low, high = (24, 37, 48), (24, 37, 48)  # Tk outline #302518 in BGR
+        if image.shape[2] == 4:
+            low, high = (*low, 0), (*high, 255)
+        outline = cv2.inRange(image, low, high)
+        gray = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
+        if cv2.countNonZero(outline):
+            mask = cv2.dilate(outline, np.ones((2*marker_radius+1,)*2, np.uint8))
+            mask = cv2.resize(mask, size, interpolation=cv2.INTER_AREA)
+            gray = cv2.inpaint(gray, mask, 3, cv2.INPAINT_NS)
+        return gray
+
+    def locate(self, image):
+        gray = self.map_gray(image, (184, 184), 4)
+        matrix = self.landmarks(gray)
+        return matrix if matrix is not None else self.terrain.locate(gray)
+
+    def landmarks(self, gray):
+        keys, desc = self.sift.detectAndCompute(gray, self.mask)
+        return self.fit(keys, desc, 6, 260, .16, 1.6)
+
+    def world_map(self, image):
+        height, width = image.shape[:2]
+        # Keep HUD controls and the circular minimap outside the search area.
+        left, top = int(.13*width), int(.11*height)
+        crop = image[top:int(.89*height), left:int(.87*width)]
+        ratio = min(1., 640/crop.shape[1])
+        size = (round(crop.shape[1]*ratio), round(crop.shape[0]*ratio))
+        gray = self.map_gray(crop, size, max(3, round(height/240)))
+        if self.map_anchor is not None:
+            previous, points, anchor_matrix = self.map_anchor
+            if previous.shape == gray.shape:
+                delta = self.map_motion(previous, gray, points)
+                if delta is not None:
+                    matrix = (np.vstack((anchor_matrix, [0,0,1])) @
+                              np.vstack((cv2.invertAffineTransform(delta), [0,0,1])))[:2]
+                    return self.screen_transform(matrix, ratio, left, top)
+            self.map_anchor = None
+        keys, desc = self.map_sift.detectAndCompute(gray, None)
+        matrix = self.fit(keys, desc, 10, .045*gray.size, .06, 20)
+        if matrix is None or matrix[0, 0] <= 0 or abs(matrix[1, 0]) > .025*matrix[0, 0]:
+            return
+        points = cv2.goodFeaturesToTrack(gray, 120, .012, 13)
+        if points is not None and len(points) >= 12:
+            self.map_anchor = gray, points, matrix
+        return self.screen_transform(matrix, ratio, left, top)
+
+    @staticmethod
+    def map_motion(previous, gray, points):
+        if cv2.mean(cv2.absdiff(previous, gray))[0] < .6:
+            return np.eye(2, 3)
+        moved, status, error = cv2.calcOpticalFlowPyrLK(previous, gray, points, None,
+                                                        winSize=(21,21), maxLevel=3)
+        keep = (status.ravel() == 1) & (error.ravel() < 13)
+        if keep.sum() < 12:
+            return
+        src, dst = points[keep], moved[keep]
+        delta, valid = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC,
+                                                   ransacReprojThreshold=1.4)
+        if delta is None or valid.sum() < max(12, .65*len(src)):
+            return
+        anchors = dst[valid.ravel().astype(bool)]
+        if cv2.contourArea(cv2.convexHull(anchors)) < .12*gray.size:
+            return
+        if .65 < delta[0,0] < 1.5 and abs(delta[1,0]) < .008:
+            return delta
+
+    @staticmethod
+    def screen_transform(matrix, ratio, left, top):
+        matrix = matrix.copy()
+        matrix[:, :2] *= ratio
+        matrix[:, 2] -= matrix[:, :2] @ [left, top]
+        return matrix
+
+    def fit(self, keys, desc, minimum, area, min_scale, max_scale):
+        if desc is None or len(keys) < minimum:
+            return
+        pairs = self.index.knnMatch(desc, k=2)
+        good = [a for a, b in pairs if a.distance < 0.78 * b.distance]
+        if len(good) < minimum:
+            return
+        screen = np.float32([keys[m.queryIdx].pt for m in good])
+        world = self.xy[[m.trainIdx for m in good]]
+        matrix, valid = cv2.estimateAffinePartial2D(screen, world, method=cv2.RANSAC,
+                                                    ransacReprojThreshold=2.2)
+        if matrix is None or valid.sum() < minimum:
+            return
+        anchors = screen[valid.ravel().astype(bool)]
+        if cv2.contourArea(cv2.convexHull(anchors)) < area:
+            return
+        scale = np.linalg.norm(matrix[0, :2])
+        if min_scale < scale < max_scale:
+            return matrix
+
+
+def game_rect():
+    hwnd = user.GetForegroundWindow()
+    title = ct.create_unicode_buffer(192)
+    user.GetWindowTextW(hwnd, title, len(title))
+    if title.value not in ("Genshin Impact", "原神"):
+        return
+    rect, origin = wt.RECT(), wt.POINT()
+    user.GetClientRect(hwnd, ct.byref(rect))
+    user.ClientToScreen(hwnd, ct.byref(origin))
+    if rect.bottom > 300:
+        return origin.x, origin.y, rect.right, rect.bottom
+
+
+def read_state():
+    path = STATE / "found.json"
+    return json.loads(path.read_text()) if path.exists() else []
+
+
+def save_state(items):
+    temp = STATE / "found.tmp"
+    temp.write_text(json.dumps(items))
+    temp.replace(STATE / "found.json")
+
+
+async def recognize(engine, image):
+    height, width = image.shape[:2]
+    writer = DataWriter()
+    writer.write_bytes(image.tobytes())
+    bitmap = SoftwareBitmap.create_copy_from_buffer(writer.detach_buffer(),
+            BitmapPixelFormat.BGRA8, width, height, BitmapAlphaMode.IGNORE)
+    try:
+        result = await engine.recognize_async(bitmap)
+        return result.text.lower()
+    finally:
+        bitmap.close()
+        writer.close()
+
+
+class DebugCapture:
+    duration = 15
+    interval = .25
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.journal = None
+        self.started = 0
+        self.finished = 0
+        self.result = ""
+
+    def start(self):
+        if self.journal is not None:
+            return
+        folder = STATE / "debug" / datetime.now().strftime("%Y-%m-%d_%H-%M-%S_%f")
+        try:
+            folder.mkdir(parents=True)
+            with self.lock:
+                self.started = time.monotonic()
+                self.journal = (folder / "events.jsonl").open("x", encoding="utf-8", buffering=1)
+            self.event("start", duration=self.duration, interval=self.interval)
+            logging.info("debug recording started: %s", folder)
+            threading.Thread(target=self.capture, args=(folder,), daemon=True).start()
+        except OSError:
+            self.finish("Ошибка записи отладки")
+            logging.exception("debug capture could not start")
+
+    def event(self, name, **fields):
+        with self.lock:
+            if self.journal is not None:
+                try:
+                    row = dict(t=round(time.monotonic()-self.started, 3), event=name, **fields)
+                    self.journal.write(json.dumps(row, ensure_ascii=False) + "\n")
+                except OSError:
+                    logging.exception("debug journal write failed")
+
+    def finish(self, result):
+        with self.lock:
+            if self.journal is not None:
+                self.journal.close()
+            self.result = result
+            self.finished = time.monotonic()
+            self.journal = None
+
+    def status(self):
+        now = time.monotonic()
+        if self.journal is not None:
+            return f"Отладка · {max(0, self.duration-int(now-self.started))} с"
+        return self.result if now-self.finished < 3 else ""
+
+    def capture(self, folder):
+        count = 0
+        reason = "timeout"
+        try:
+            with mss.MSS() as grabber:
+                while time.monotonic()-self.started < self.duration:
+                    tick = time.monotonic()
+                    rect = game_rect()
+                    if not rect:
+                        reason = "game lost focus"
+                        break
+                    x, y, w, h = rect
+                    shot = np.asarray(grabber.grab(dict(left=x, top=y, width=w, height=h)))
+                    if game_rect() != rect:
+                        reason = "window changed"
+                        break
+                    stamp = round((tick-self.started)*1000)
+                    name = f"{stamp:05d}ms.jpg"
+                    ok, jpeg = cv2.imencode(".jpg", shot, [cv2.IMWRITE_JPEG_QUALITY, 88])
+                    if not ok:
+                        raise OSError("JPEG encoding failed")
+                    (folder / name).write_bytes(jpeg.tobytes())
+                    count += 1
+                    self.event("frame", file=name, captured_ms=stamp, rect=rect)
+                    time.sleep(max(0, tick+self.interval-time.monotonic()))
+        except Exception:
+            reason = "capture error"
+            logging.exception("debug capture failed")
+        finally:
+            self.event("end", frames=count, reason=reason)
+            self.finish(f"Отладка · кадров: {count}" if reason != "capture error" else "Ошибка записи отладки")
+
+
+class HUD:
+    def __init__(self, root):
+        self.root = root
+        self.canvas = tk.Canvas(root, bg="#010203", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        root.overrideredirect(True)
+        root.attributes("-topmost", True, "-transparentcolor", "#010203")
+        root.update_idletasks()
+        hwnd = user.GetAncestor(root.winfo_id(), 2)
+        flags = user.GetWindowLongW(hwnd, -20)
+        user.SetWindowLongW(hwnd, -20, flags | 0x20 | 0x80000 | 0x08000000 | 0x80)
+        root.withdraw()
+        self.matcher = Matcher()
+        self.chests = json.loads((BASE / "chest_data/chests.json").read_bytes())
+        extra = json.loads((BASE / "chest_data/exploration.json").read_bytes())
+        self.catalog = extra["types"]
+        self.points = self.chests + extra["points"]
+        self.xy = np.array([row[1:3] for row in self.points])
+        self.groups = np.array([self.catalog[r[3]][0] if r[3] in self.catalog else "chests" for r in self.points])
+        titles = {"common":"Обычный сундук","exquisite":"Богатый сундук","precious":"Драгоценный сундук",
+                  "luxurious":"Роскошный сундук","remarkable":"Удивительный сундук","puzzle":"Сундук механизма"}
+        self.labels = {item:(self.catalog[k][1] if k in self.catalog else titles[k]) for item,_,_,k in self.points}
+        self.settings_window = None
+        self.settings_event = threading.Event()
+        self.quit_event = threading.Event()
+        self.settings_stamp = None
+        self.next_settings_check = 0
+        self.found = read_state()
+        self.capture = mss.MSS()
+        languages = [l.language_tag for l in OcrEngine.available_recognizer_languages]
+        lang = next((l for l in languages if l.startswith("ru")), None)
+        self.ocr = (OcrEngine.try_create_from_language(Language(lang)) if lang
+                    else OcrEngine.try_create_from_user_profile_languages())
+        self.pending = None
+        self.loop = asyncio.new_event_loop()
+        self.reward_visible = False
+        self.notice = ""
+        self.notice_until = 0
+        self.geometry = None
+        self.on_world_map = False
+        self.next_map_check = 0
+        self.map_hint_until = 0
+        self.map_key = threading.Event()
+        self.interact_key = threading.Event()
+        self.escape_key = threading.Event()
+        self.tick_timer = None
+        self.drawn_world = None
+        self.map_targets = ()
+        self.hovered = None
+        self.load_preferences()
+        self.actions = deque()
+        self.debug = DebugCapture()
+        logging.info("ready, OCR languages %s, desktop capture enabled", languages)
+
+    def grab(self, x, y, w, h):
+        return np.asarray(self.capture.grab(dict(left=x, top=y, width=w, height=h)))
+
+    def text(self, x, y, w, h):
+        return self.loop.run_until_complete(recognize(self.ocr, self.grab(x, y, w, h)))
+
+    def check_opening(self, candidates, rect, now, distances=None):
+        if not self.ocr:
+            self.debug.event("ocr_unavailable")
+            return
+        x, y, w, h = rect
+        def region(left, top, width, height):
+            return self.text(x+int(w*left), y+int(h*top), int(w*width), int(h*height))
+        raw_prompt = region(.53, .37, .28, .30)
+        prompt = re.sub(r"[\W_]+", "", raw_prompt.casefold())
+        # The adjective alone is insufficient: artifacts can also be called precious.
+        has_chest = "сундук" in prompt or "chest" in prompt
+        kind = next((k for k, words in WORDS.items() if any(word in prompt for word in words)), None)
+        if has_chest and "драгоцен" in prompt:
+            kind = "precious"
+        close = []
+        for idx in candidates:
+            marker_kind = self.chests[idx][3]
+            if distances is not None and distances[idx] >= 12 and marker_kind != kind:
+                continue
+            if kind is None or marker_kind in (kind, "puzzle"):
+                close.append(idx)
+        rewards = region(.015, .36, .32, .44)
+        reward = any(word in rewards for word in REWARDS)
+        if self.debug.journal is not None:
+            self.debug.event("detection", prompt=raw_prompt, rewards=rewards, kind=kind,
+                             has_chest=has_chest, reward=reward, previous_reward=self.reward_visible,
+                             matches=[self.chests[i][0] for i in close],
+                             pending=self.chests[self.pending[0]][0] if self.pending else None)
+        if has_chest and len(close) == 1 and self.chests[close[0]][0] not in self.found:
+            if self.pending is None or self.pending[0] != close[0]:
+                logging.info("chest prompt near %d, OCR type=%s", self.chests[close[0]][0], kind)
+            self.pending = (int(close[0]), now)
+        elif self.pending:
+            idx, last = self.pending
+            if now - last > 4 or idx not in candidates or has_chest:
+                self.pending = None
+            elif not has_chest and reward and not self.reward_visible:
+                item = self.chests[idx][0]
+                updated = self.found + [item]
+                save_state(updated)
+                self.found = updated
+                self.pending = None
+                logging.info("confirmed chest %d", item)
+                self.debug.event("saved", chest=item)
+        self.reward_visible = reward
+
+    def place_canvas(self, width, height, x, y):
+        pos = f"{width}x{height}{x:+d}{y:+d}"
+        if pos != self.geometry:
+            self.root.geometry(pos)
+            self.geometry = pos
+        self.root.deiconify()
+
+    def draw_symbol(self, x, y, r, kind, item):
+        group = self.catalog[kind][0] if kind in self.catalog else "chests"
+        color = prefs.PALETTE.get(group) or COLORS[kind]
+        options = dict(outline="#302518", fill=color, tags=(f"chest{item}",))
+        if group == "oculi":
+            self.canvas.create_polygon(x,y-r-2,x+r+1,y,x,y+r+2,x-r-1,y, **options)
+        elif group == "seelies":
+            self.canvas.create_oval(x-r-1,y-r-1,x+r+1,y+r+1, **options)
+        elif group == "challenges":
+            self.canvas.create_polygon(x,y-r-2,x+r+1,y+r,x-r-1,y+r, **options)
+        elif group == "puzzles":
+            self.canvas.create_rectangle(x-r,y-r,x+r,y+r, **options)
+        else:
+            self.canvas.create_rectangle(x-r-1,y-r,x+r+1,y+r, **options)
+            self.canvas.create_line(x-r,y-1,x+r,y-1, fill="#302518")
+
+    def draw_world(self, matrix, rect):
+        x, y, width, height = rect
+        self.place_canvas(width, height, x, y)
+        inverse = cv2.invertAffineTransform(matrix)
+        pixels = self.xy @ inverse[:, :2].T + inverse[:, 2]
+        px, py = pixels.T
+        visible = (px > 12) & (px < width-12) & (py > .075*height) & (py < .945*height)
+        found = set(self.found)
+        radius = max(3, round(height/240))
+        targets = []
+        for idx in np.flatnonzero(visible & self.enabled):
+            item, _, _, kind = self.points[idx]
+            if item in found:
+                continue
+            u, v = pixels[idx]
+            self.draw_symbol(u, v, radius, kind, item)
+            targets.append((item, x+u, y+v, radius))
+        self.map_targets = tuple(targets)
+        self.hovered = None
+        self.canvas.create_text(width//2, height-18, tags=("shortcut",), text=f"{self.mark_shortcut} — отметить объект под курсором",
+                                fill="#fff1c8", font=("Segoe UI", 10, "bold"))
+
+    def target_at(self, x, y):
+        # Later markers are drawn above earlier ones when their centers coincide.
+        hits = [(abs(x-u)**2 + abs(y-v)**2, -order, item)
+                for order, (item, u, v, r) in enumerate(self.map_targets)
+                if abs(x-u) <= r+7 and abs(y-v) <= r+7]
+        return min(hits)[2] if hits else None
+
+    def load_preferences(self):
+        groups, self.bindings = prefs.load()
+        self.key_codes = {k: prefs.parse(v) for k,v in self.bindings.items()}
+        self.enabled = np.isin(self.groups, groups)
+        # The known Pneumousia chest belongs to both chest and puzzle filters.
+        if "puzzles" in groups:
+            self.enabled[:len(self.chests)] |= [r[3] == "puzzle" for r in self.chests]
+        self.drawn_world = None
+        self.mark_shortcut = self.bindings["mark"]
+
+    def open_settings(self):
+        if self.settings_window is None or not self.settings_window.winfo_exists():
+            self.settings_window = tk.Toplevel(self.root)
+            prefs.show(self.settings_window)
+        self.settings_window.deiconify()
+        self.settings_window.lift()
+        self.settings_window.focus_force()
+
+    def key_action(self, action, cursor=None):
+        if action == "mark":
+            if cursor is None:
+                cursor = wt.POINT()
+                if not user.GetCursorPos(ct.byref(cursor)):
+                    return
+            self.queue_mark(cursor.x, cursor.y)
+        elif action.startswith("undo"):
+            self.actions.append(("undo",))
+        elif action.startswith("debug"):
+            self.debug.start()
+        elif action == "settings":
+            self.settings_event.set()
+        elif action == "quit":
+            self.quit_event.set()
+        elif action == "map":
+            self.map_key.set()
+        elif action == "interact":
+            self.interact_key.set()
+
+    def listen_map_keys(self):
+        ids = {action:i for i,action in enumerate(prefs.ACTIONS,1)}
+        previous = set()
+        registered = {}
+        held = set()
+        message = wt.MSG()
+        while True:
+            focused = bool(game_rect())
+            codes = self.key_codes
+            active = {(action,mods,key) for action,(mods,key) in codes.items()
+                      if focused and (action != "mark" or self.on_world_map)}
+            for action,mods,key in previous - active:
+                if registered.pop(action, False):
+                    user.UnregisterHotKey(None, ids[action])
+                held.discard(action)
+            for action,mods,key in active - previous:
+                if action not in ("map", "interact"):
+                    registered[action] = bool(user.RegisterHotKey(None, ids[action], 0x4000|mods, key))
+                    logging.info("shortcut %s %s: %s", action, self.bindings[action],
+                                 "registered" if registered[action] else "polling fallback")
+            previous = active
+            while user.PeekMessageW(ct.byref(message), None, 0x312, 0x312, 1):
+                if not focused:
+                    continue
+                for action,mods,key in active:
+                    if (message.wParam == ids[action] and registered.get(action)
+                            and (message.lParam >> 16) == key and (message.lParam & 15) == mods):
+                        self.key_action(action, message.pt)
+                        break
+            modifiers = sum(bit for bit,vk in prefs.MODS.values() if user.GetAsyncKeyState(vk)&0x8000)
+            down = {action for action,mods,key in active if not registered.get(action)
+                    and mods == modifiers and user.GetAsyncKeyState(key)&0x8000}
+            if focused and self.on_world_map and user.GetAsyncKeyState(0x1B)&0x8000:
+                down.add("escape")
+            for action in down - held:
+                if action == "escape":
+                    self.escape_key.set()
+                else:
+                    self.key_action(action)
+            held = down
+            time.sleep(.016)
+
+    def queue_mark(self, x, y):
+        item = self.target_at(x, y)
+        logging.info("map shortcut pressed at %d,%d target=%s", x, y, item)
+        if item is not None:
+            self.actions.append(("mark", time.monotonic(), item, x, y))
+
+    def apply_actions(self, world_map):
+        while self.actions:
+            action = self.actions.popleft()
+            if action[0] == "undo":
+                if self.found:
+                    restored = self.found[-1]
+                    updated = self.found[:-1]
+                    save_state(updated)
+                    self.found = updated
+                    self.drawn_world = None
+                    self.notice = "Последняя отметка отменена"
+                    logging.info("restored chest %d", restored)
+                else:
+                    self.notice = "Нет отметок для отмены"
+                self.notice_until = time.monotonic() + 2
+            elif world_map:
+                _, at, item, u, v = action
+                if (time.monotonic()-at < .8 and item not in self.found
+                        and self.target_at(u, v) == item):
+                    updated = self.found + [item]
+                    save_state(updated)
+                    self.found = updated
+                    self.drawn_world = None
+                    logging.info("manually marked chest %d", item)
+
+    def watch_map_keys(self):
+        if self.quit_event.is_set():
+            self.root.destroy()
+            return
+        if self.settings_event.is_set():
+            self.settings_event.clear()
+            self.open_settings()
+        if time.monotonic() >= self.next_settings_check:
+            self.next_settings_check = time.monotonic()+.5
+            try:
+                stamp = prefs.FILE.stat().st_mtime_ns
+            except FileNotFoundError:
+                stamp = 0
+            if stamp != self.settings_stamp:
+                self.load_preferences()
+                self.settings_stamp = stamp
+        pressed, escaped = self.map_key.is_set(), self.escape_key.is_set()
+        if pressed:
+            self.map_key.clear()
+        if escaped:
+            self.escape_key.clear()
+        if (pressed or (escaped and self.on_world_map)) and game_rect():
+            self.map_hint_until = time.monotonic() + 1.2
+            self.next_map_check = 0
+            if self.tick_timer is not None:
+                self.root.after_cancel(self.tick_timer)
+            self.tick_timer = self.root.after(20, self.tick)
+        self.root.after(20, self.watch_map_keys)
+
+    def tick(self):
+        self.tick_timer = None
+        delay = 500
+        try:
+            rect = game_rect()
+            if not rect:
+                self.map_targets = ()
+                self.actions.clear()
+                self.root.withdraw()
+                self.next_map_check = 0
+                self.on_world_map = False
+                self.matcher.map_anchor = None
+                self.drawn_world = None
+                self.pending = None
+                self.reward_visible = False
+                return
+            x, y, w, h = rect
+            s = h / 1080
+            size = round(184*s)
+            left, top = x+round(76*s), y+round(33*s)
+            now = time.monotonic()
+            transition = now < self.map_hint_until
+            if self.on_world_map or transition or now >= self.next_map_check:
+                matrix = self.matcher.world_map(self.grab(x, y, w, h))
+                self.on_world_map = matrix is not None
+                self.next_map_check = now + 4
+                if self.on_world_map:
+                    # Reuse the canvas while the map, window and collection are stationary.
+                    signature = (rect, len(self.found))
+                    redraw = self.drawn_world is None or self.drawn_world[0] != signature
+                    if not redraw:
+                        corners = np.array([[0,w,0,w], [0,0,h,h], [1,1,1,1]])
+                        drift = (matrix - self.drawn_world[1]) @ corners
+                        redraw = np.max(np.abs(drift)) > .65 * matrix[0,0]
+                    if redraw:
+                        self.canvas.delete("all")
+                        self.draw_world(matrix, rect)
+                        self.drawn_world = signature, matrix
+                    selected = None
+                    cursor = wt.POINT()
+                    if user.GetCursorPos(ct.byref(cursor)):
+                        selected = self.target_at(cursor.x, cursor.y)
+                        if selected != self.hovered:
+                            self.canvas.itemconfigure(f"chest{self.hovered}", outline="#302518", width=1)
+                            self.canvas.itemconfigure(f"chest{selected}", outline="white", width=3)
+                            self.hovered = selected
+                    self.apply_actions(True)
+                    hint = (f"{self.mark_shortcut} — отметить   ·   {self.bindings['undo']} — отменить"
+                            f"   ·   {self.bindings['settings']} — настройки")
+                    if selected is not None:
+                        hint = self.labels[selected] + "   ·   " + hint
+                    self.canvas.itemconfigure("shortcut", text=self.debug.status() or
+                                              (self.notice if now < self.notice_until else hint))
+                    if self.debug.journal is not None:
+                        self.debug.event("world_map")
+                    self.pending = None
+                    self.reward_visible = False
+                    delay = 40
+                    return
+            self.drawn_world = None
+            self.map_targets = ()
+            self.apply_actions(False)
+            self.canvas.delete("all")
+            if transition:
+                delay = 55
+                return
+            transform = self.matcher.locate(self.grab(left, top, size, size))
+            interacted = self.interact_key.is_set()
+            if interacted:
+                self.interact_key.clear()
+            self.place_canvas(size, size+28, left, top)
+            if transform is None:
+                self.debug.event("minimap_unmatched", interact=interacted)
+                if interacted:
+                    logging.info("interaction: minimap position unavailable")
+                self.next_map_check = min(self.next_map_check, now + .5)
+                if self.pending and time.monotonic() - self.pending[1] > 4:
+                    self.pending = None
+                    self.reward_visible = False
+                status = "Ищу мини-карту"
+            else:
+                center = transform @ np.array([92, 92, 1])
+                dist = np.linalg.norm(self.xy - center, axis=1)
+                if interacted:
+                    nearest = int(np.argmin(dist[:len(self.chests)]))
+                    logging.info("interaction at %.1f,%.1f: nearest chest %d (%s), distance %.1f",
+                                 *center, self.chests[nearest][0], self.chests[nearest][3], dist[nearest])
+                inverse = cv2.invertAffineTransform(transform)
+                chest_dist = dist[:len(self.chests)]
+                close = np.flatnonzero(chest_dist < 20)
+                if self.debug.journal is not None:
+                    self.debug.event("position", center=center.tolist(), interact=interacted,
+                                     nearby=[dict(id=self.chests[i][0], kind=self.chests[i][3],
+                                                  distance=round(float(dist[i]), 2),
+                                                  found=self.chests[i][0] in self.found)
+                                             for i in np.argsort(chest_dist)[:5]])
+                for idx in np.flatnonzero((dist < 160) & self.enabled):
+                    item, wx, wy, kind = self.points[idx]
+                    if item in self.found:
+                        continue
+                    px, py = inverse @ [wx, wy, 1]
+                    if np.hypot(px-92, py-92) > 87:
+                        continue
+                    px, py = px*s, py*s
+                    self.draw_symbol(px, py, 4, kind, item)
+                if len(close) or self.pending:
+                    self.check_opening(close, rect, time.monotonic(), dist)
+                    delay = 150
+                else:
+                    self.reward_visible = False
+                status = f"Собрано: {len(self.found)}"
+                if not self.ocr:
+                    status += " · OCR недоступен"
+            self.canvas.create_text(size/2, size+10, text=self.debug.status() or
+                                    (self.notice if now < self.notice_until else status), fill="#fff1c8",
+                                    font=("Segoe UI", 9, "bold"))
+        except Exception:
+            self.debug.event("tick_error")
+            logging.exception("capture or recognition failed")
+            self.pending = None
+            self.root.withdraw()
+            delay = 2000
+        finally:
+            self.tick_timer = self.root.after(delay, self.tick)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(filename=STATE/"overlay.log", level=logging.INFO,
+                        format="%(asctime)s %(message)s", encoding="utf8")
+    mutex = ct.windll.kernel32.CreateMutexW(None, False, "Local\\GenshinChestHUD")
+    if ct.windll.kernel32.GetLastError() != 183:
+        try:
+            user.SetProcessDPIAware()
+            window = tk.Tk()
+            app = HUD(window)
+            threading.Thread(target=app.listen_map_keys, daemon=True).start()
+            app.tick_timer = window.after(10, app.tick)
+            window.after(0, app.watch_map_keys)
+            window.mainloop()
+        except Exception:
+            logging.exception("startup failed")
+            raise

@@ -1,0 +1,8 @@
+opencv-python-headless>=4.10
+numpy>=2
+mss>=10.2
+winrt-Windows.Media.Ocr
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Storage.Streams
+winrt-Windows.Globalization
+winrt-Windows.Foundation
