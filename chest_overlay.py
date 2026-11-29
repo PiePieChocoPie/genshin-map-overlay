@@ -37,6 +37,12 @@ WORDS = {"common": ("обычный", "common"), "exquisite": ("богатый",
          "remarkable": ("удивительный", "remarkable")}
 REWARDS = ("опыт приключений", "камень истока", "печать анемо", "печать гидро",
            "печать луны", "adventure exp", "primogem", "hydro sigil", "lunar sigil")
+OCULUS_NAMES = {
+    "o5": ("анемокул", "anemoculus"), "o6": ("геокул", "geoculus"),
+    "o194": ("электрокул", "electroculus"), "o403": ("дендрокул", "dendroculus"),
+    "o508": ("гидрокул", "hydroculus"), "o626": ("пирокул", "pyroculus"),
+    "o694": ("лунокул", "lunoculus"), "o833": ("криокул", "cryoculus"),
+}
 
 
 class TerrainMatcher:
@@ -381,6 +387,8 @@ class HUD:
         self.points = self.chests + extra["points"]
         self.xy = np.array([row[1:3] for row in self.points])
         self.groups = np.array([self.catalog[r[3]][0] if r[3] in self.catalog else "chests" for r in self.points])
+        self.oculi = np.flatnonzero(self.groups == "oculi")
+        self.oculus_seen = {}
         titles = {"common":"Обычный сундук","exquisite":"Богатый сундук","precious":"Драгоценный сундук",
                   "luxurious":"Роскошный сундук","remarkable":"Удивительный сундук","puzzle":"Сундук механизма"}
         self.labels = {item:(self.catalog[k][1] if k in self.catalog else titles[k]) for item,_,_,k in self.points}
@@ -422,7 +430,36 @@ class HUD:
     def text(self, x, y, w, h):
         return self.loop.run_until_complete(recognize(self.ocr, self.grab(x, y, w, h)))
 
-    def check_opening(self, candidates, rect, now, distances=None):
+    def reward_text(self, rect):
+        x, y, w, h = rect
+        return self.text(x+int(w*.015), y+int(h*.36), int(w*.32), int(h*.44))
+
+    def check_oculus(self, nearby, distances, rewards, now):
+        text = rewards.casefold()
+        for kind, names in OCULUS_NAMES.items():
+            received = "получено" in text or "obtained" in text
+            suffix = r"\b" if received else r"\b\s*[xх×]\s*1\b"
+            if not any(re.search(rf"\b{name}{suffix}", text) for name in names):
+                continue
+            last = self.oculus_seen.get(kind, float("-inf"))
+            self.oculus_seen[kind] = now
+            if now - last < 2:
+                continue
+            eligible = [i for i in nearby if self.points[i][3] == kind]
+            self.debug.event("oculus_reward", text=rewards, kind=kind,
+                             matches=[self.points[i][0] for i in eligible])
+            if len(eligible) != 1:
+                continue
+            item = self.points[eligible[0]][0]
+            if item in self.found:
+                continue
+            updated = self.found + [item]
+            save_state(updated)
+            self.found = updated
+            logging.info("confirmed oculus %d at distance %.1f", item, distances[eligible[0]])
+            self.debug.event("saved_oculus", id=item)
+
+    def check_opening(self, candidates, rect, now, distances=None, rewards=None):
         if not self.ocr:
             self.debug.event("ocr_unavailable")
             return
@@ -447,7 +484,8 @@ class HUD:
             nearest, runner_up = sorted(close, key=distances.__getitem__)[:2]
             if distances[nearest] < 3 and distances[runner_up] - distances[nearest] > 5:
                 close = [nearest]
-        rewards = region(.015, .36, .32, .44)
+        if rewards is None:
+            rewards = self.reward_text(rect)
         reward = any(word in rewards for word in REWARDS)
         if self.debug.journal is not None:
             self.debug.event("detection", prompt=raw_prompt, rewards=rewards, kind=kind,
@@ -775,6 +813,7 @@ class HUD:
                 inverse = cv2.invertAffineTransform(transform)
                 chest_dist = dist[:len(self.chests)]
                 close = np.flatnonzero(chest_dist < 20)
+                nearby_oculi = self.oculi[dist[self.oculi] < 9]
                 if self.debug.journal is not None:
                     self.debug.event("position", center=center.tolist(), interact=interacted,
                                      nearby=[dict(id=self.chests[i][0], kind=self.chests[i][3],
@@ -790,8 +829,15 @@ class HUD:
                         continue
                     px, py = px*s, py*s
                     self.draw_symbol(px, py, 4, kind, item)
-                if len(close) or self.pending:
-                    self.check_opening(close, rect, time.monotonic(), dist)
+                if len(close) or self.pending or len(nearby_oculi):
+                    sample_time = time.monotonic()
+                    rewards = self.reward_text(rect) if self.ocr else ""
+                    if rewards:
+                        self.check_oculus(nearby_oculi, dist, rewards, sample_time)
+                    if len(close) or self.pending:
+                        self.check_opening(close, rect, sample_time, dist, rewards)
+                    else:
+                        self.reward_visible = False
                     delay = 150
                 else:
                     self.reward_visible = False
