@@ -108,6 +108,8 @@ class Matcher:
         with np.load(BASE / "chest_data/pyramid.npz") as ref:
             self.pyramid_xy = ref["xy"]
             self.pyramid_desc = ref["desc"].astype(np.float32)
+        with np.load(BASE / "chest_data/eastern-coast.npz") as ref:
+            self.coast_reference = ref["xy"], ref["desc"].astype(np.float32)
         self.detail_matcher = cv2.BFMatcher()
         self.sift = cv2.SIFT_create(nfeatures=160, contrastThreshold=0.014)
         self.map_sift = cv2.SIFT_create(nfeatures=1100, contrastThreshold=0.012)
@@ -154,6 +156,9 @@ class Matcher:
             matrix = self.fit(keys, desc, 9, 430, .23, .34,
                               reference=(self.pyramid_xy, self.pyramid_desc))
         if matrix is not None and matrix[0, 0] > 0 and abs(matrix[1, 0]) < .075*matrix[0, 0]:
+            return matrix
+        matrix = self.fit(keys, desc, 8, 330, .65, 1.05, reference=self.coast_reference)
+        if matrix is not None and matrix[0, 0] > 0 and abs(matrix[1, 0]) < .055*matrix[0, 0]:
             return matrix
         if self.visible_layer is not None:
             matrix = self.fit(keys, desc, 12, 600, .15, 1.65, reference=self.visible_layer)
@@ -400,6 +405,36 @@ class DebugCapture:
             self.finish(f"Отладка · кадров: {count}" if reason != "capture error" else "Ошибка записи отладки")
 
 
+class MinimapContinuity:
+    def __init__(self):
+        self.anchor = None
+
+    def update(self, crop, transform, now, geometry):
+        if transform is None and self.anchor is None:
+            return None
+        gray = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGRA2GRAY), (184, 184))
+        if transform is not None:
+            self.anchor = gray, transform, now, geometry
+            return transform
+        previous, matrix, confirmed_at, previous_geometry = self.anchor
+        if geometry != previous_geometry or now-confirmed_at > 2:
+            self.anchor = None
+            return None
+        mask = np.zeros_like(gray)
+        cv2.circle(mask, (92, 92), 76, 255, -1)
+        cv2.circle(mask, (92, 92), 18, 0, -1)
+        points = cv2.goodFeaturesToTrack(previous, 85, .015, 8, mask=mask)
+        if points is None or len(points) < 12:
+            return None
+        motion = Matcher.map_motion(previous, gray, points)
+        if motion is None or abs(motion[0, 0]-1) > .08:
+            return None
+        inverse = cv2.invertAffineTransform(motion)
+        tracked = matrix @ np.vstack((inverse, [0, 0, 1]))
+        self.anchor = gray, tracked, confirmed_at, geometry
+        return tracked
+
+
 class HUD:
     def __init__(self, root):
         self.root = root
@@ -413,6 +448,7 @@ class HUD:
         user.SetWindowLongW(hwnd, -20, flags | 0x20 | 0x80000 | 0x08000000 | 0x80)
         root.withdraw()
         self.matcher = Matcher()
+        self.minimap_continuity = MinimapContinuity()
         self.chests = json.loads((BASE / "chest_data/chests.json").read_bytes())
         extra = json.loads((BASE / "chest_data/exploration.json").read_bytes())
         self.catalog = extra["types"]
@@ -598,6 +634,7 @@ class HUD:
     def load_preferences(self):
         groups, self.bindings, resolution = prefs.load()
         if resolution != getattr(self, "resolution", None):
+            self.minimap_continuity.anchor = None
             self.matcher.map_anchor = None
             self.matcher.terrain.last = None
             self.next_map_check = 0
@@ -772,6 +809,7 @@ class HUD:
             window_rect = game_rect()
             rect = game_viewport(window_rect, self.resolution) if window_rect else None
             if not rect:
+                self.minimap_continuity.anchor = None
                 self.map_targets = ()
                 self.actions.clear()
                 self.nearest_event.clear()
@@ -796,6 +834,7 @@ class HUD:
                 self.on_world_map = matrix is not None
                 self.next_map_check = now + 4
                 if self.on_world_map:
+                    self.minimap_continuity.anchor = None
                     self.nearest_event.clear()
                     if not was_on_map:
                         self.matcher.remember_visible_layer(map_frame, matrix)
@@ -836,6 +875,7 @@ class HUD:
             self.apply_actions(False)
             self.canvas.delete("all")
             if transition:
+                self.minimap_continuity.anchor = None
                 delay = 55
                 return
             crop = self.grab(left, top, size, size)
@@ -853,13 +893,20 @@ class HUD:
                 fallback = self.matcher.locate(screen[v:v+side, u:u+side])
                 if fallback is not None:
                     transform = fallback
+                    crop = screen[v:v+side, u:u+side]
                     rect = window_rect
                     left, top, size, s = wx+u, wy+v, side, scale
             interacted = self.interact_key.is_set()
             if interacted:
                 self.interact_key.clear()
             self.place_canvas(size, size+28, left, top)
-            if transform is None:
+            confirmed = transform is not None
+            transform = self.minimap_continuity.update(crop, transform, now, (left, top, size))
+            if not confirmed:
+                if self.nearest_event.is_set():
+                    self.nearest_event.clear()
+                    self.notice = "Для отметки нужна подтверждённая позиция"
+                    self.notice_until = time.monotonic() + 2
                 self.debug.minimap_miss(crop, (left, top, size, size), window_rect,
                                          self.resolution, interacted)
                 if interacted:
@@ -869,10 +916,10 @@ class HUD:
                     self.pending = None
                     self.reward_visible = False
                 status = "Позиция не найдена · M — карта"
-            else:
+            if transform is not None:
                 center = transform @ np.array([92, 92, 1])
                 dist = np.linalg.norm(self.xy - center, axis=1)
-                if self.nearest_event.is_set():
+                if confirmed and self.nearest_event.is_set():
                     self.nearest_event.clear()
                     self.mark_nearest(dist, transform)
                 if interacted:
@@ -898,7 +945,7 @@ class HUD:
                         continue
                     px, py = px*s, py*s
                     self.draw_symbol(px, py, 4, kind, item)
-                if len(close) or self.pending or len(nearby_oculi):
+                if confirmed and (len(close) or self.pending or len(nearby_oculi)):
                     sample_time = time.monotonic()
                     rewards = self.reward_text(rect) if self.ocr else ""
                     if rewards:
@@ -908,7 +955,7 @@ class HUD:
                     else:
                         self.reward_visible = False
                     delay = 150
-                else:
+                elif confirmed:
                     self.reward_visible = False
                 status = f"Собрано: {len(self.found)}"
                 if not self.ocr:
@@ -917,6 +964,7 @@ class HUD:
                                     (self.notice if now < self.notice_until else status), fill="#fff1c8",
                                     font=("Segoe UI", 9, "bold"))
         except Exception:
+            self.minimap_continuity.anchor = None
             self.debug.event("tick_error")
             logging.exception("capture or recognition failed")
             self.pending = None
