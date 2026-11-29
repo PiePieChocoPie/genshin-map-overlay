@@ -728,13 +728,15 @@ class HUD:
         if item is not None:
             self.actions.append(("mark", time.monotonic(), item, x, y))
 
-    def mark_nearest(self, distances, transform):
+    def nearest_marker(self, distances, transform):
         found = set(self.found)
         radius = min(160, 87*np.linalg.norm(transform[0, :2]))
         candidates = [idx for idx in np.flatnonzero(self.enabled & (distances < radius))
                       if self.points[idx][0] not in found]
-        if candidates:
-            idx = min(candidates, key=distances.__getitem__)
+        return min(candidates, key=distances.__getitem__, default=None)
+
+    def mark_nearest(self, idx):
+        if idx is not None:
             item = self.points[idx][0]
             updated = self.found + [item]
             save_state(updated)
@@ -899,7 +901,8 @@ class HUD:
             interacted = self.interact_key.is_set()
             if interacted:
                 self.interact_key.clear()
-            self.place_canvas(size, size+28, left, top)
+            label_height = max(80, round(80*s))
+            self.place_canvas(size, size+label_height, left, top)
             confirmed = transform is not None
             transform = self.minimap_continuity.update(crop, transform, now, (left, top, size))
             if not confirmed:
@@ -921,7 +924,7 @@ class HUD:
                 dist = np.linalg.norm(self.xy - center, axis=1)
                 if confirmed and self.nearest_event.is_set():
                     self.nearest_event.clear()
-                    self.mark_nearest(dist, transform)
+                    self.mark_nearest(self.nearest_marker(dist, transform))
                 if interacted:
                     nearest = int(np.argmin(dist[:len(self.chests)]))
                     logging.info("interaction at %.1f,%.1f: nearest chest %d (%s), distance %.1f",
@@ -960,8 +963,13 @@ class HUD:
                 status = f"Собрано: {len(self.found)}"
                 if not self.ocr:
                     status += " · OCR недоступен"
-            self.canvas.create_text(size/2, size+10, text=self.debug.status() or
+                target = self.nearest_marker(dist, transform) if confirmed else None
+                if target is not None:
+                    item = self.points[target][0]
+                    status = f"{self.labels[item]}\n{self.bindings['nearest']} — отметить"
+            self.canvas.create_text(size/2, size+6, text=self.debug.status() or
                                     (self.notice if now < self.notice_until else status), fill="#fff1c8",
+                                    anchor="n", justify="center", width=size-8,
                                     font=("Segoe UI", 9, "bold"))
         except Exception:
             self.minimap_continuity.anchor = None

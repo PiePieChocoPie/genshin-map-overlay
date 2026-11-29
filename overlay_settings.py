@@ -13,7 +13,7 @@ GROUPS = {"chests": "Сундуки", "oculi": "Окулы", "seelies": "Феи 
 PALETTE = {"oculi": "#70dcff", "seelies": "#75efcc", "challenges": "#ff8984", "puzzles": "#d6a1ff"}
 ACTIONS = {
     "mark": ("Отметить под курсором", "Ctrl+Shift+J"),
-    "nearest": ("Отметить ближайшее на мини-карте", "Ctrl+Shift+H"),
+    "nearest": ("Снять ближайшую метку", "Ctrl+Shift+H"),
     "undo": ("Отменить отметку", "Ctrl+Shift+K"),
     "undo_alt": ("Отмена · запасная", "Ctrl+Alt+Backspace"),
     "debug": ("Записать отладку", "Ctrl+Shift+F10"),
