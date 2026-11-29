@@ -448,6 +448,30 @@ class MinimapContinuity:
         return tracked
 
 
+class DialogueRepeat:
+    def __init__(self):
+        self.enabled = False
+        self.pressed = False
+        self.deadline = 0
+
+    def release(self):
+        if self.pressed:
+            user.keybd_event(ord("F"), 0x21, 2, 0)
+            self.pressed = False
+
+    def tick(self, now, allowed):
+        if not self.enabled or not allowed:
+            self.release()
+        elif now >= self.deadline:
+            if self.pressed:
+                self.release()
+                self.deadline = now + .12
+            elif not user.GetAsyncKeyState(ord("F")) & 0x8000:
+                user.keybd_event(ord("F"), 0x21, 0, 0)
+                self.pressed = True
+                self.deadline = now + .045
+
+
 class HUD:
     def __init__(self, root):
         self.root = root
@@ -476,6 +500,7 @@ class HUD:
         self.settings_window = None
         self.settings_event = threading.Event()
         self.nearest_event = threading.Event()
+        self.dialog_repeat = DialogueRepeat()
         self.quit_event = threading.Event()
         self.settings_stamp = None
         self.next_settings_check = 0
@@ -681,6 +706,11 @@ class HUD:
             self.actions.append(("undo",))
         elif action == "nearest":
             self.nearest_event.set()
+        elif action == "dialog_skip":
+            self.dialog_repeat.enabled = not self.dialog_repeat.enabled
+            self.notice = ("Автоповтор F включён" if self.dialog_repeat.enabled
+                           else "Автоповтор F выключен")
+            self.notice_until = time.monotonic() + 2
         elif action.startswith("debug"):
             self.debug.start()
         elif action == "settings":
@@ -733,6 +763,7 @@ class HUD:
                 else:
                     self.key_action(action)
             held = down
+            self.dialog_repeat.tick(time.monotonic(), focused and not self.on_world_map and not modifiers)
             time.sleep(.016)
 
     def queue_mark(self, x, y):
@@ -980,8 +1011,10 @@ class HUD:
                 if target is not None:
                     item = self.points[target][0]
                     status = f"{self.labels[item]}\n{self.bindings['nearest']} — отметить\n{status}"
-            self.canvas.create_text(size/2, size+6, text=self.debug.status() or
-                                    (self.notice if now < self.notice_until else status), fill="#fff1c8",
+            status = self.debug.status() or (self.notice if now < self.notice_until else status)
+            if self.dialog_repeat.enabled:
+                status += f"\nАвто F · {self.bindings['dialog_skip']}"
+            self.canvas.create_text(size/2, size+6, text=status, fill="#fff1c8",
                                     anchor="n", justify="center", width=size-8,
                                     font=("Segoe UI", 9, "bold"))
         except Exception:
@@ -1012,7 +1045,11 @@ if __name__ == "__main__":
             threading.Thread(target=app.listen_map_keys, daemon=True).start()
             app.tick_timer = window.after(10, app.tick)
             window.after(0, app.watch_map_keys)
-            window.mainloop()
+            try:
+                window.mainloop()
+            finally:
+                app.dialog_repeat.enabled = False
+                app.dialog_repeat.release()
         except Exception:
             logging.exception("startup failed")
             raise

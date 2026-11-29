@@ -37,6 +37,7 @@ PALETTE = {"oculi": "#70dcff", "seelies": "#75efcc", "challenges": "#ff8984", "p
 ACTIONS = {
     "mark": ("Отметить под курсором", "Ctrl+Shift+J"),
     "nearest": ("Снять ближайшую метку", "Ctrl+Shift+H"),
+    "dialog_skip": ("Автоповтор F для диалогов", "Ctrl+Shift+F12"),
     "undo": ("Отменить отметку", "Ctrl+Shift+K"),
     "undo_alt": ("Отмена · запасная", "Ctrl+Alt+Backspace"),
     "debug": ("Записать отладку", "Ctrl+Shift+F10"),
@@ -64,11 +65,12 @@ def load():
         raw = json.loads(FILE.read_text("utf-8"))
         groups = [g for g in raw["groups"] if g in GROUPS]
         keys = {**DEFAULT_KEYS, **{k:v for k,v in raw["keys"].items() if k in ACTIONS}}
-        if "nearest" not in raw["keys"]:
-            used = {parse(value) for action, value in keys.items() if action != "nearest"}
-            keys["nearest"] = next(value for value in ("Ctrl+Shift+H", "Ctrl+Alt+H",
-                                   *(f"Ctrl+Shift+F{i}" for i in range(1, 13)))
-                                   if parse(value) not in used)
+        for action in ("nearest", "dialog_skip"):
+            if action not in raw["keys"]:
+                used = {parse(value) for key, value in keys.items() if key != action}
+                keys[action] = next(value for value in (DEFAULT_KEYS[action],
+                                    *(f"Ctrl+Shift+F{i}" for i in range(1, 25)))
+                                    if parse(value) not in used)
         if len({parse(v) for v in keys.values()}) != len(keys):
             raise ValueError("duplicate shortcuts")
         resolution = raw.get("resolution")
