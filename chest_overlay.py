@@ -300,6 +300,21 @@ class DebugCapture:
                 except OSError:
                     logging.exception("debug journal write failed")
 
+    def minimap_miss(self, crop, rect, window, resolution, interact):
+        with self.lock:
+            if self.journal is None:
+                return
+            stamp = round((time.monotonic()-self.started)*1000)
+            path = Path(self.journal.name).with_name(f"minimap-{stamp:05d}ms.png")
+        try:
+            ok, png = cv2.imencode(".png", crop)
+            if ok:
+                path.write_bytes(png.tobytes())
+            self.event("minimap_unmatched", interact=interact, crop=path.name if ok else None,
+                       rect=rect, window=window, resolution=resolution)
+        except OSError:
+            logging.exception("debug minimap write failed")
+
     def finish(self, result):
         with self.lock:
             if self.journal is not None:
@@ -723,13 +738,26 @@ class HUD:
             if transition:
                 delay = 55
                 return
-            transform = self.matcher.locate(self.grab(left, top, size, size))
+            crop = self.grab(left, top, size, size)
+            transform = self.matcher.locate(crop)
+            if transform is None:
+                # Use the same client-area capture as diagnostic screenshots.
+                wx, wy, ww, wh = window_rect
+                screen = self.grab(wx, wy, ww, wh)
+                scale = min(wh / 1080, ww / 1920)
+                u, v, side = (round(value*scale) for value in (76, 33, 184))
+                fallback = self.matcher.locate(screen[v:v+side, u:u+side])
+                if fallback is not None:
+                    transform = fallback
+                    rect = window_rect
+                    left, top, size, s = wx+u, wy+v, side, scale
             interacted = self.interact_key.is_set()
             if interacted:
                 self.interact_key.clear()
             self.place_canvas(size, size+28, left, top)
             if transform is None:
-                self.debug.event("minimap_unmatched", interact=interacted)
+                self.debug.minimap_miss(crop, (left, top, size, size), window_rect,
+                                         self.resolution, interacted)
                 if interacted:
                     logging.info("interaction: minimap position unavailable")
                 self.next_map_check = min(self.next_map_check, now + .5)
