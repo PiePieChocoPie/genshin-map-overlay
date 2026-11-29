@@ -449,6 +449,29 @@ class MinimapContinuity:
         return tracked
 
 
+class KeyboardInput(ct.Structure):
+    _fields_ = [("vk", wt.WORD), ("scan", wt.WORD), ("flags", wt.DWORD),
+                ("time", wt.DWORD), ("extra", ct.c_size_t)]
+
+
+class MouseInput(ct.Structure):
+    _fields_ = [("x", wt.LONG), ("y", wt.LONG), ("data", wt.DWORD),
+                ("flags", wt.DWORD), ("time", wt.DWORD), ("extra", ct.c_size_t)]
+
+
+class InputData(ct.Union):
+    _fields_ = [("keyboard", KeyboardInput), ("mouse", MouseInput)]
+
+
+class WindowsInput(ct.Structure):
+    _fields_ = [("type", wt.DWORD), ("data", InputData)]
+
+
+def send_dialogue_key(release):
+    stroke = WindowsInput(1, InputData(keyboard=KeyboardInput(0, 0x21, 0x0A if release else 0x08)))
+    return user.SendInput(1, ct.byref(stroke), ct.sizeof(stroke)) == 1
+
+
 class DialogueRepeat:
     def __init__(self):
         self.enabled = False
@@ -457,8 +480,7 @@ class DialogueRepeat:
 
     def release(self):
         if self.pressed:
-            user.keybd_event(ord("F"), 0x21, 2, 0)
-            self.pressed = False
+            self.pressed = not send_dialogue_key(True)
 
     def tick(self, now, allowed):
         if not self.enabled or not allowed:
@@ -468,7 +490,10 @@ class DialogueRepeat:
                 self.release()
                 self.deadline = now + .12
             elif not user.GetAsyncKeyState(ord("F")) & 0x8000:
-                user.keybd_event(ord("F"), 0x21, 0, 0)
+                if not send_dialogue_key(False):
+                    self.enabled = False
+                    logging.warning("Windows refused to send dialogue key F")
+                    return False
                 self.pressed = True
                 self.deadline = now + .045
 
@@ -774,7 +799,9 @@ class HUD:
                 else:
                     self.key_action(action)
             held = down
-            self.dialog_repeat.tick(time.monotonic(), focused and not self.on_world_map and not modifiers)
+            if self.dialog_repeat.tick(time.monotonic(), focused and not self.on_world_map and not modifiers) is False:
+                self.notice = "Windows заблокировала F. Проверь права запуска."
+                self.notice_until = time.monotonic() + 5
             time.sleep(.016)
 
     def queue_mark(self, x, y):
