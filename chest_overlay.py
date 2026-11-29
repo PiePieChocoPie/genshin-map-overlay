@@ -116,6 +116,19 @@ class Matcher:
         cv2.circle(self.mask, (92, 92), 14, 0, -1)
         self.terrain = TerrainMatcher()
         self.map_anchor = None
+        self.visible_layer = None
+
+    def remember_visible_layer(self, image, transform):
+        # The game draws the selected floor over the surface map. Store
+        # landmarks from that floor in the common world coordinate system.
+        height, width = image.shape[:2]
+        x, y = width//4, height//5
+        patch = image[y:height-y, x:width-x]
+        gray = self.map_gray(patch, (patch.shape[1], patch.shape[0]), max(3, round(height/240)))
+        keys, desc = self.map_sift.detectAndCompute(gray, None)
+        if desc is not None and len(desc) >= 20:
+            pixels = np.float32([(k.pt[0]+x, k.pt[1]+y) for k in keys])
+            self.visible_layer = (pixels @ transform[:, :2].T + transform[:, 2], desc)
 
     @staticmethod
     def map_gray(image, size, marker_radius):
@@ -142,6 +155,10 @@ class Matcher:
                               reference=(self.pyramid_xy, self.pyramid_desc))
         if matrix is not None and matrix[0, 0] > 0 and abs(matrix[1, 0]) < .075*matrix[0, 0]:
             return matrix
+        if self.visible_layer is not None:
+            matrix = self.fit(keys, desc, 12, 600, .15, 1.65, reference=self.visible_layer)
+            if matrix is not None and matrix[0, 0] > 0 and abs(matrix[1, 0]) < .055*matrix[0, 0]:
+                return matrix
         terrain = self.terrain.locate(gray)
         if terrain is not None:
             return terrain
@@ -748,10 +765,14 @@ class HUD:
             now = time.monotonic()
             transition = now < self.map_hint_until
             if self.on_world_map or transition or now >= self.next_map_check:
-                matrix = self.matcher.world_map(self.grab(x, y, w, h))
+                was_on_map = self.on_world_map
+                map_frame = self.grab(x, y, w, h)
+                matrix = self.matcher.world_map(map_frame)
                 self.on_world_map = matrix is not None
                 self.next_map_check = now + 4
                 if self.on_world_map:
+                    if not was_on_map:
+                        self.matcher.remember_visible_layer(map_frame, matrix)
                     # Reuse the canvas while the map, window and collection are stationary.
                     signature = (rect, len(self.found))
                     redraw = self.drawn_world is None or self.drawn_world[0] != signature
