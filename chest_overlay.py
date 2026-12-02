@@ -515,6 +515,14 @@ class HUD:
         self.chests = json.loads((BASE / "chest_data/chests.json").read_bytes())
         extra = json.loads((BASE / "chest_data/exploration.json").read_bytes())
         self.catalog = extra["types"]
+        assets = BASE / "chest_data"
+        self.tips = json.loads((assets / "tips.json").read_bytes())
+        self.tip_directions = json.loads((assets / "tip_directions.json").read_bytes())
+        icon_types = json.loads((assets / "marker_icons.json").read_bytes())
+        self.icon_indices = {code: i for i, code in enumerate(icon_types)}
+        self.icon_atlas = cv2.imdecode(np.frombuffer((assets / "marker_icons.png").read_bytes(),
+                                                    np.uint8), cv2.IMREAD_UNCHANGED)
+        self.icons = {}
         self.points = self.chests + extra["points"]
         self.xy = np.array([row[1:3] for row in self.points])
         self.groups = np.array([self.catalog[r[3]][0] if r[3] in self.catalog else "chests" for r in self.points])
@@ -661,20 +669,47 @@ class HUD:
         self.root.deiconify()
 
     def draw_symbol(self, x, y, r, kind, item):
-        group = self.catalog[kind][0] if kind in self.catalog else "chests"
-        color = prefs.PALETTE.get(group) or COLORS[kind]
-        options = dict(outline="#302518", fill=color, tags=(f"chest{item}",))
-        if group == "oculi":
-            self.canvas.create_polygon(x,y-r-2,x+r+1,y,x,y+r+2,x-r-1,y, **options)
-        elif group == "seelies":
-            self.canvas.create_oval(x-r-1,y-r-1,x+r+1,y+r+1, **options)
-        elif group == "challenges":
-            self.canvas.create_polygon(x,y-r-2,x+r+1,y+r,x-r-1,y+r, **options)
-        elif group == "puzzles":
-            self.canvas.create_rectangle(x-r,y-r,x+r,y+r, **options)
-        else:
-            self.canvas.create_rectangle(x-r-1,y-r,x+r+1,y+r, **options)
-            self.canvas.create_line(x-r,y-1,x+r,y-1, fill="#302518")
+        code = {"common": "o17", "exquisite": "o44", "precious": "o45",
+                "luxurious": "o46", "remarkable": "o269", "puzzle": "o499"}.get(kind, kind)
+        key = (code, r)
+        if key not in self.icons:
+            row, col = divmod(self.icon_indices[code], 16)
+            tile = self.icon_atlas[row*64:(row+1)*64, col*64:(col+1)*64]
+            pixels = cv2.resize(tile, (2*r+1, 2*r+1), interpolation=cv2.INTER_AREA)
+            pixels[:, :, 3] = np.where(pixels[:, :, 3] >= 128, 255, 0)
+            self.icons[key] = tk.PhotoImage(master=self.root, data=cv2.imencode(".png", pixels)[1].tobytes())
+        self.canvas.create_image(x, y, image=self.icons[key], tags=(f"chest{item}",))
+
+    def show_map_tip(self, item, width, height, origin_x, origin_y):
+        self.canvas.delete("map_tip")
+        self.hovered = item
+        if item is None:
+            return
+        _, sx, sy, radius = next(t for t in self.map_targets if t[0] == item)
+        x, y = sx-origin_x, sy-origin_y
+        self.canvas.create_oval(x-radius-2, y-radius-2, x+radius+2, y+radius+2,
+                                outline="#ffe9ad", width=2, tags="map_tip")
+        body = self.tips.get(str(item))
+        if not body:
+            directions = ("северу", "северо-востоку", "востоку", "юго-востоку",
+                          "югу", "юго-западу", "западу", "северо-западу")
+            direction = directions[self.tip_directions[str(item)]]
+            body = f"На карте объект к {direction} от ближайшей точки телепортации."
+        title = self.canvas.create_text(0, 0, text=self.labels[item], anchor="nw",
+                                        fill="#ffe1a3", font=("Segoe UI", 11, "bold"), tags="tip_text")
+        title_box = self.canvas.bbox(title)
+        self.canvas.create_text(0, title_box[3]+3, text=body, anchor="nw",
+                                width=min(width-48, 350), fill="#f3f5fa", font=("Segoe UI", 10),
+                                tags="tip_text")
+        left, top, right, bottom = self.canvas.bbox("tip_text")
+        tw, th = right-left+20, bottom-top+16
+        bx = x+radius+8 if x+radius+8+tw <= width-4 else max(4, x-radius-8-tw)
+        by = max(4, min(y-radius, height-th-4))
+        panel = self.canvas.create_rectangle(bx, by, bx+tw, by+th, fill="#192332",
+                                             outline="#9c8965", tags="map_tip")
+        self.canvas.move("tip_text", bx+10-left, by+8-top)
+        self.canvas.tag_lower(panel, "tip_text")
+        self.canvas.addtag_withtag("map_tip", "tip_text")
 
     def draw_world(self, matrix, rect):
         x, y, width, height = rect
@@ -684,7 +719,7 @@ class HUD:
         px, py = pixels.T
         visible = (px > 12) & (px < width-12) & (py > .075*height) & (py < .945*height)
         found = set(self.found)
-        radius = max(3, round(height/240))
+        radius = max(7, round(height/120))
         targets = []
         for idx in np.flatnonzero(visible & self.enabled):
             item, _, _, kind = self.points[idx]
@@ -937,10 +972,8 @@ class HUD:
                     cursor = wt.POINT()
                     if user.GetCursorPos(ct.byref(cursor)):
                         selected = self.target_at(cursor.x, cursor.y)
-                        if selected != self.hovered:
-                            self.canvas.itemconfigure(f"chest{self.hovered}", outline="#302518", width=1)
-                            self.canvas.itemconfigure(f"chest{selected}", outline="white", width=3)
-                            self.hovered = selected
+                    if selected != self.hovered:
+                        self.show_map_tip(selected, w, h, x, y)
                     self.apply_actions(True)
                     hint = (f"{self.mark_shortcut} — отметить   ·   {self.bindings['undo']} — отменить"
                             f"   ·   {self.bindings['settings']} — настройки")
@@ -1029,7 +1062,7 @@ class HUD:
                     if np.hypot(px-92, py-92) > 87:
                         continue
                     px, py = px*s, py*s
-                    self.draw_symbol(px, py, 4, kind, item)
+                    self.draw_symbol(px, py, max(5, round(6*s)), kind, item)
                 if confirmed and (len(close) or self.pending or len(nearby_oculi)):
                     sample_time = time.monotonic()
                     rewards = self.reward_text(rect) if self.ocr else ""
